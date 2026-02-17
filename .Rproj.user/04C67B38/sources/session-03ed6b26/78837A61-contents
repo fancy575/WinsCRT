@@ -1,0 +1,30 @@
+desc_lines <- c(
+  "Package: WinsCRT",
+  "Type: Package",
+  "Title: Win Statistics Inference for Cluster-Randomized Trials",
+  "Version: 0.1.0",
+  "Authors@R: person(given = \"Xi\", family = \"Fang\", email = \"x.fang@yale.edu\", role = c(\"aut\", \"cre\"))",
+  "Description: Provides estimation and inference for win-statistics estimands in cluster-randomized trials using prioritized longitudinal event-log outcomes.",
+  "License: GPL-3",
+  "Encoding: UTF-8",
+  "LazyData: true",
+  "Imports: stats, Rcpp",
+  "LinkingTo: Rcpp",
+  "Roxygen: list(markdown = TRUE)",
+  "RoxygenNote: 7.3.2"
+)
+
+writeLines(desc_lines, "DESCRIPTION", useBytes = TRUE)
+read.dcf("DESCRIPTION")
+
+
+desc <- readLines("DESCRIPTION", warn = FALSE)
+desc[grep("^Authors@R:", desc)] <- paste0(
+  "Authors@R: c(",
+  "person(given = \"Xi\", family = \"Fang\", email = \"x.fang@yale.edu\", role = c(\"aut\", \"cre\")), ",
+  "person(given = \"Fan\", family = \"Li\", email = \"fan.f.li@yale.edu\", role = \"aut\")",
+  ")"
+)
+writeLines(desc, "DESCRIPTION", useBytes = TRUE)
+read.dcf("DESCRIPTION")
+

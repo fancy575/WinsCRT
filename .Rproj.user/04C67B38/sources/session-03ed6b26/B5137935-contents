@@ -1,0 +1,24 @@
+# Simple one-shot data generation (RStudio)
+source("dat_gen.R")   # must contain sim_dat()
+
+# one setting only
+dat <- sim_dat(
+  M    = 100,      # fixed
+  Nbar = 20,
+  cvN  = 0.3,      # choose one: 0.3 or 0.5
+  a1   = 2,        # choose (a1,a2) as (2,2) or (1,1)
+  a2   = 2,
+  eta  = 2,        # choose one: 1, 2, or 4
+  cens = 0.5,      # fixed
+  q    = 0.5,
+  th1  = 0,        # null setting (use log(0.85) for alt)
+  th2  = 0,        # null setting (use log(0.80) for alt)
+  k1   = 1.2, l1 = 0.05,
+  k2   = 1.0, l2 = 0.08,
+  tau  = 10,       # choose one: 10 or 70
+  Nmin = 5,
+  seed = 2026
+)
+
+# done: this is your one generated longitudinal event-log dataset
+head(dat)

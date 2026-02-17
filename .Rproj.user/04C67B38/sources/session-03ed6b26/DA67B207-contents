@@ -1,0 +1,278 @@
+#!/usr/bin/env Rscript
+
+# ============================================================
+# run_sim.R  —  run one scenario under null or alt (SLURM-safe)
+# Output:
+#   list(
+#     scenario = data.frame(...),
+#     results  = list(
+#       WD   = list(wald_score=df, wald_proj=df, ...),
+#       WR   = list(...),
+#       WO   = list(...),
+#       DOOR = list(...)
+#     )
+#   )
+# where each df has one row per iteration (rep).
+# ============================================================
+
+source("dat_gen.R")  # must define sim_dat() and fit_all()
+
+# ---- small CLI parser (no extra packages) ----
+arg_get <- function(flag, default = NULL) {
+  a <- commandArgs(trailingOnly = TRUE)
+  i <- match(flag, a)
+  if (!is.na(i) && i < length(a)) return(a[i + 1])
+  default
+}
+
+# ------------------------------------------------------------
+# Scenario grid (48)
+#  - cens fixed at 0.5
+#  - tau varies: 10, 70
+# ------------------------------------------------------------
+make_scenarios <- function() {
+  M_vals   <- c(20L, 100L)
+  cv_vals  <- c(0.3, 0.5)
+  frailty  <- list(c(2, 2), c(1, 1))
+  eta_vals <- c(1, 2, 4)
+  
+  cen_vals <- c(0.5)        # FIXED censoring
+  tau_vals <- c(10, 70)     # TWO tau conditions
+  
+  out <- vector("list", length(M_vals) * length(cv_vals) * length(frailty) *
+                  length(eta_vals) * length(cen_vals) * length(tau_vals))
+  s <- 0L
+  
+  for (M in M_vals)
+    for (cvN in cv_vals)
+      for (a in frailty)
+        for (eta in eta_vals)
+          for (cen in cen_vals)
+            for (tau in tau_vals) {
+              s <- s + 1L
+              out[[s]] <- data.frame(
+                scen = s,
+                M    = as.integer(M),
+                cvN  = cvN,
+                a1   = a[1],
+                a2   = a[2],
+                eta  = eta,
+                cens = cen,
+                tau  = tau,
+                stringsAsFactors = FALSE
+              )
+            }
+  
+  do.call(rbind, out)
+}
+
+# ------------------------------------------------------------
+# Helper: initialize nested result containers
+# ------------------------------------------------------------
+.init_nested <- function(estm, meth) {
+  res <- setNames(vector("list", length(estm)), estm)
+  for (e in estm) {
+    res[[e]] <- setNames(vector("list", length(meth)), meth)
+    for (m in meth) res[[e]][[m]] <- NULL
+  }
+  res
+}
+
+# ------------------------------------------------------------
+# Helper: append one row to results[[estimand]][[method]]
+# ------------------------------------------------------------
+.append_row <- function(container, estimand, method, row_df) {
+  cur <- container[[estimand]][[method]]
+  if (is.null(cur)) {
+    container[[estimand]][[method]] <- row_df
+  } else {
+    container[[estimand]][[method]] <- rbind(cur, row_df)
+  }
+  container
+}
+
+# ------------------------------------------------------------
+# Run one scenario under one configuration
+# ------------------------------------------------------------
+run_scenario <- function(scen,
+                         cfg = c("null", "alt"),
+                         reps = 1000L,
+                         seed = 1L,
+                         q = 0.5,
+                         Nbar = 20,
+                         # fixed Weibull/admin — set to paper values
+                         k1 = 1.2, l1 = 0.05,
+                         k2 = 1.0, l2 = 0.08,
+                         Nmin = 5L,
+                         alpha = 0.05,
+                         B = 1000L,
+                         use_t = TRUE,
+                         # choose which estimands & methods to evaluate
+                         estm = c("WD","WR","WO","DOOR"),
+                         meth = c("wald_score","wald_proj","wald_jk","perm","score","jel")) {
+  
+  cfg  <- match.arg(cfg)
+  reps <- as.integer(reps)
+  seed <- as.integer(seed)
+  
+  estm <- match.arg(estm, c("WD","WR","WO","DOOR"), several.ok = TRUE)
+  meth <- match.arg(meth, c("wald_score","wald_proj","wald_jk","perm","score","jel"), several.ok = TRUE)
+  
+  scen_tab <- make_scenarios()
+  if (!(scen %in% scen_tab$scen)) stop("Unknown scen.", call. = FALSE)
+  sc <- scen_tab[scen_tab$scen == scen, , drop = FALSE]
+  
+  # config-specific effects (simulation log-HR inputs, not estimands)
+  if (cfg == "null") {
+    th1 <- 0
+    th2 <- 0
+  } else {
+    th1 <- log(0.85)
+    th2 <- log(0.80)
+  }
+  
+  # scenario meta saved once
+  scen_meta <- data.frame(
+    scen = scen,
+    cfg  = cfg,
+    M    = sc$M,
+    cvN  = sc$cvN,
+    a1   = sc$a1,
+    a2   = sc$a2,
+    eta  = sc$eta,
+    cens = sc$cens,     # fixed at 0.5 in grid
+    tau  = sc$tau,      # varies: 10 vs 70
+    q    = q,
+    Nbar = Nbar,
+    k1 = k1, l1 = l1,
+    k2 = k2, l2 = l2,
+    Nmin = as.integer(Nmin),
+    alpha = alpha,
+    B = as.integer(B),
+    use_t = isTRUE(use_t),
+    stringsAsFactors = FALSE
+  )
+  
+  # nested results container
+  out_nested <- .init_nested(estm, meth)
+  
+  base_seed <- seed + 100000L * (scen - 1L) + 1000L * as.integer(cfg == "alt")
+  
+  for (r in seq_len(reps)) {
+    
+    dat <- sim_dat(
+      M    = sc$M,
+      Nbar = Nbar,
+      cvN  = sc$cvN,
+      a1   = sc$a1,
+      a2   = sc$a2,
+      eta  = sc$eta,
+      cens = sc$cens,    # = 0.5 fixed
+      q    = q,
+      th1  = th1,
+      th2  = th2,
+      k1   = k1, l1 = l1,
+      k2   = k2, l2 = l2,
+      tau  = sc$tau,     # scenario-specific tau = 10 or 70
+      Nmin = as.integer(Nmin),
+      seed = base_seed + r
+    )
+    
+    # fit_all returns long tidy rows; we reorganize into nested list
+    fit <- fit_all(
+      dat,
+      alpha = alpha,
+      estm  = estm,
+      meth  = meth,
+      B     = as.integer(B),
+      use_t = use_t
+    )
+    
+    # Expect columns at least: meth, estm
+    if (!("meth" %in% names(fit))) .stop("fit_all() must return column 'meth'.")
+    if (!("estm" %in% names(fit))) .stop("fit_all() must return column 'estm'.")
+    
+    for (i in seq_len(nrow(fit))) {
+      e <- as.character(fit$estm[i])
+      m <- as.character(fit$meth[i])
+      
+      if (!(e %in% estm)) next
+      if (!(m %in% meth)) next
+      
+      pi_tie <- NA_real_
+      if ("pi_tie" %in% names(fit)) {
+        pi_tie <- suppressWarnings(as.numeric(fit$pi_tie[i]))
+      } else if ("p_tie" %in% names(fit)) {
+        pi_tie <- suppressWarnings(as.numeric(fit$p_tie[i]))
+      }
+      
+      est <- if ("est" %in% names(fit)) fit$est[i] else NA_real_
+      se  <- if ("se"  %in% names(fit)) fit$se[i]  else NA_real_
+      dfv <- if ("df"  %in% names(fit)) fit$df[i]  else NA_real_
+      p   <- if ("p"   %in% names(fit)) fit$p[i]   else if ("p_value" %in% names(fit)) fit$p_value[i] else NA_real_
+      rej <- if ("rej" %in% names(fit)) fit$rej[i] else as.integer(is.finite(p) && p < alpha)
+      
+      z <- if ("stat" %in% names(fit)) fit$stat[i] else if ("statistic" %in% names(fit)) fit$statistic[i] else NA_real_
+      
+      v <- if ("var" %in% names(fit)) fit$var[i] else if (is.finite(se)) se^2 else NA_real_
+      
+      row_df <- cbind(
+        scen_meta,
+        data.frame(
+          rep = r,
+          method = m,
+          pi_tie = pi_tie,
+          estimand = e,
+          est = est,
+          var = v,
+          se  = se,
+          z   = z,
+          df  = dfv,
+          p   = p,
+          rej = rej,
+          stringsAsFactors = FALSE
+        )
+      )
+      
+      out_nested <- .append_row(out_nested, e, m, row_df)
+    }
+  }
+  
+  # return final object
+  list(
+    scenario = scen_meta,
+    results  = out_nested
+  )
+}
+
+# ------------------------------------------------------------
+# Main (CLI entry)
+# ------------------------------------------------------------
+if (!interactive()) {
+  scen <- as.integer(arg_get("--scen"))
+  cfg  <- arg_get("--cfg", "null")
+  reps <- as.integer(arg_get("--R", "5000"))
+  seed <- as.integer(arg_get("--seed", "1"))
+  outd <- arg_get("--out", "results")
+  
+  # optional overrides
+  q     <- as.numeric(arg_get("--q", "0.5"))
+  B     <- as.integer(arg_get("--B", "2000"))
+  use_t <- as.logical(arg_get("--use_t", "FALSE"))
+  
+  if (is.na(scen)) stop("Missing --scen", call. = FALSE)
+  if (!dir.exists(outd)) dir.create(outd, recursive = TRUE)
+  
+  ans <- run_scenario(
+    scen = scen,
+    cfg  = cfg,
+    reps = reps,
+    seed = seed,
+    q    = q,
+    B    = B,
+    use_t = use_t
+  )
+  
+  outf <- file.path(outd, sprintf("scen_twojkemp_%02d_%s.rds", scen, cfg))
+  saveRDS(ans, outf)
+}

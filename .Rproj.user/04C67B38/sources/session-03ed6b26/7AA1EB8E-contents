@@ -1,0 +1,20 @@
+# 1) Restart R session first (Session -> Restart R), then run:
+
+# 2) Remove old broken install
+remove.packages("WinsCRT")
+
+# 3) Clean build artifacts in your package source folder
+pkg <- "/path/to/your/WinsCRT"   # <-- change this
+setwd(pkg)
+
+unlink(c("NAMESPACE", "man", "Meta"), recursive = TRUE, force = TRUE)
+unlink(list.files("src", pattern = "\\.(o|so|dll)$", full.names = TRUE), force = TRUE)
+
+# 4) Re-generate docs and namespace
+devtools::document()
+
+# 5) Install fresh
+devtools::install(upgrade = "never", build = TRUE)
+
+# 6) Load package
+library(WinsCRT)

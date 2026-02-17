@@ -1,0 +1,1228 @@
+# ============================================================
+# CRT win-statistics (eventlog-native)
+# R layer only. C++ unchanged.
+# Uses: win_core_fast_cpp(), win_core_tc_fast_cpp()
+# Estimands: WD, WR, WO, DOOR (no log-scale)
+# Tests: wald_score, wald_proj, wald_jk, perm, score, jel
+#
+# REVISION (2026-02-02):
+#  - Adds plug-in pi_tie in cw_est() already present
+#  - For WR and WO:
+#      * SE computed on log-scale via delta method holding pi_tie fixed
+#      * Wald statistics computed on log-scale
+#      * CI computed on log-scale then exponentiated back
+#  - Jackknife: computes SE/CI on log-scale for WR/WO (log-jackknife)
+#  - Score method: reports SE/CI on log-scale for WR/WO (pi_tie fixed)
+#  - Adds fields: ci_lo, ci_hi, se_scale ("native" or "log")
+# ============================================================
+
+Rcpp::sourceCpp("win_kernels.cpp")
+
+# -------------------------
+# Utilities
+# -------------------------
+.stop <- function(...) stop(..., call. = FALSE)
+.match <- function(x, choices) match.arg(x, choices)
+
+.p_from_stat <- function(stat, alternative, df = NULL) {
+  if (!is.finite(stat)) return(NA_real_)
+  alternative <- match.arg(alternative, c("two.sided","greater","less"))
+  if (is.null(df)) {
+    if (alternative == "two.sided") return(2 * stats::pnorm(-abs(stat)))
+    if (alternative == "greater")   return(stats::pnorm(-stat))
+    if (alternative == "less")      return(stats::pnorm(stat))
+  } else {
+    if (alternative == "two.sided") return(2 * stats::pt(-abs(stat), df = df))
+    if (alternative == "greater")   return(stats::pt(-stat, df = df))
+    if (alternative == "less")      return(stats::pt(stat, df = df))
+  }
+  NA_real_
+}
+
+.crit_val <- function(alpha = 0.05, alternative = "two.sided", df = NULL) {
+  alternative <- match.arg(alternative, c("two.sided","greater","less"))
+  if (alternative == "two.sided") {
+    a2 <- alpha / 2
+    if (is.null(df)) return(stats::qnorm(1 - a2))
+    return(stats::qt(1 - a2, df = df))
+  } else {
+    if (is.null(df)) return(stats::qnorm(1 - alpha))
+    return(stats::qt(1 - alpha, df = df))
+  }
+}
+
+.null0 <- function(estimand) {
+  switch(estimand,
+         WD   = 0,
+         WR   = 1,
+         WO   = 1,
+         DOOR = 0.5,
+         .stop("Unknown estimand: ", estimand))
+}
+
+# Delta map Var(WD) -> Var(tau) using tau = g(WD, pi_tie),
+# matching your existing approach (treating pi_tie as plug-in constant).
+# NOTE: For WR/WO we now prefer log-scale delta elsewhere; this remains for native-scale use.
+.delta_var_from_varWD <- function(varWD, WD, pi_tie, estimand) {
+  if (!is.finite(varWD)) return(NA_real_)
+  if (estimand == "WD")   return(varWD)
+  if (estimand == "DOOR") return((0.5)^2 * varWD)
+  
+  if (estimand == "WO") {
+    # WO = (1+WD)/(1-WD)
+    d <- 2 / (1 - WD)^2
+    return(d^2 * varWD)
+  }
+  
+  if (estimand == "WR") {
+    # WR = (1 + x)/(1 - x), x = WD/(1 - pi_tie)
+    a <- (1 - pi_tie)
+    x <- WD / a
+    dWRdx <- 2 / (1 - x)^2
+    dx <- 1 / a
+    d <- dWRdx * dx
+    return(d^2 * varWD)
+  }
+  
+  .stop("Unknown estimand: ", estimand)
+}
+
+# ---- log-scale delta derivatives holding pi_tie fixed ----
+# WO = (1+WD)/(1-WD)  => d/dWD log WO = 2/(1 - WD^2)
+.dlogWO_dWD <- function(WD) {
+  if (!is.finite(WD)) return(NA_real_)
+  if (abs(WD) >= 1) return(NA_real_)
+  2 / (1 - WD^2)
+}
+
+# WR = (a+WD)/(a-WD), a = 1 - pi_tie (treated fixed)
+# => d/dWD log WR = 2a/(a^2 - WD^2)
+.dlogWR_dWD <- function(WD, pi_tie) {
+  if (!is.finite(WD) || !is.finite(pi_tie)) return(NA_real_)
+  a <- 1 - pi_tie
+  if (!is.finite(a) || a <= 0) return(NA_real_)
+  if (abs(WD) >= a) return(NA_real_)
+  2 * a / (a^2 - WD^2)
+}
+
+# compute (WD, WR, WO, DOOR, pi_*) from WD and pi_tie
+.est_from_WD_tie <- function(WD, pi_tie) {
+  pi_win  <- 0.5 * ((1 - pi_tie) + WD)
+  pi_loss <- 0.5 * ((1 - pi_tie) - WD)
+  
+  WR <- if (pi_loss > 0 && pi_win > 0) pi_win / pi_loss else NA_real_
+  WO <- if ((pi_loss + 0.5*pi_tie) > 0 && (pi_win + 0.5*pi_tie) > 0)
+    (pi_win + 0.5*pi_tie) / (pi_loss + 0.5*pi_tie) else NA_real_
+  DOOR <- pi_win + 0.5*pi_tie
+  
+  list(WD = WD, WR = WR, WO = WO, DOOR = DOOR,
+       pi_win = pi_win, pi_loss = pi_loss, pi_tie = pi_tie)
+}
+
+# compute tau from totals (WLdiff, Tties, denom)
+.tau_from_totals <- function(WLdiff, Tties, denom, estimand) {
+  WD <- WLdiff / denom
+  pi_tie <- Tties / denom
+  .est_from_WD_tie(WD, pi_tie)[[estimand]]
+}
+
+# -------------------------
+# Core builders (short names)
+# -------------------------
+
+# Score core: returns cluster scores S_i, sizes N_i, tie matrix.
+cw_core <- function(data, cluster, subject, time, status, strict = TRUE) {
+  if (!is.data.frame(data)) .stop("data must be a data.frame")
+  for (nm in c(cluster, subject, time, status)) if (!nm %in% names(data)) .stop("Missing column: ", nm)
+  
+  st <- data[[status]]
+  if (any(is.na(st))) .stop("status has NA")
+  st <- as.integer(st)
+  if (any(st < 0L)) .stop("status must be >= 0")
+  K <- suppressWarnings(max(st[st > 0L], na.rm = TRUE))
+  if (!is.finite(K) || K < 1L) .stop("No event types found (status>0).")
+  
+  subj_id <- interaction(data[[cluster]], data[[subject]], drop = TRUE)
+  subj_idx <- as.integer(subj_id)
+  nsubj <- nlevels(subj_id)
+  
+  clus_f <- factor(data[[cluster]])
+  clus_idx_rows <- as.integer(clus_f)
+  
+  out <- win_core_fast_cpp(
+    subj    = subj_idx,
+    cluster = clus_idx_rows,
+    time    = as.numeric(data[[time]]),
+    status  = st,
+    nsubj   = nsubj,
+    K       = K,
+    strict  = isTRUE(strict)
+  )
+  
+  core <- list(
+    S = out$S,
+    N = out$N_clust,
+    Tmat = out$Tmat,
+    Umat = out$Umat,  # needed by JK/JEL
+    K = out$K,
+    cluster_levels = levels(clus_f),
+    nsubj = nsubj
+  )
+  class(core) <- "cw_core"
+  core
+}
+
+# Projection core: returns subject-level win/loss counts + totals W/L/T + cluster treatment A_clust etc.
+cw_core_tc <- function(data, cluster, subject, trt, time, status, strict = TRUE) {
+  if (!is.data.frame(data)) .stop("data must be a data.frame")
+  for (nm in c(cluster, subject, trt, time, status)) if (!nm %in% names(data)) .stop("Missing column: ", nm)
+  
+  st <- data[[status]]
+  if (any(is.na(st))) .stop("status has NA")
+  st <- as.integer(st)
+  if (any(st < 0L)) .stop("status must be >= 0")
+  K <- suppressWarnings(max(st[st > 0L], na.rm = TRUE))
+  if (!is.finite(K) || K < 1L) .stop("No event types found (status>0).")
+  
+  subj_id <- interaction(data[[cluster]], data[[subject]], drop = TRUE)
+  subj_idx <- as.integer(subj_id)
+  nsubj <- nlevels(subj_id)
+  
+  clus_f <- factor(data[[cluster]])
+  clus_idx_rows <- as.integer(clus_f)
+  
+  trt_rows <- as.integer(data[[trt]])
+  if (any(!trt_rows %in% c(0L,1L), na.rm = TRUE)) .stop("trt must be coded 0/1")
+  
+  out <- win_core_tc_fast_cpp(
+    subj    = subj_idx,
+    cluster = clus_idx_rows,
+    trt     = trt_rows,
+    time    = as.numeric(data[[time]]),
+    status  = st,
+    nsubj   = nsubj,
+    K       = K,
+    strict  = isTRUE(strict)
+  )
+  
+  core <- c(out, list(cluster_levels = levels(clus_f)))
+  class(core) <- "cw_core_tc"
+  core
+}
+
+# cluster treatment vector A_i (0/1) from data
+cw_A <- function(data, cluster, trt) {
+  clus_f <- factor(data[[cluster]])
+  trt_rows <- as.integer(data[[trt]])
+  if (any(!trt_rows %in% c(0L,1L), na.rm = TRUE)) .stop("trt must be coded 0/1")
+  A <- tapply(trt_rows, as.integer(clus_f), function(z) {
+    u <- unique(z)
+    if (length(u) != 1) .stop("trt must be constant within cluster")
+    u
+  })
+  as.integer(A)
+}
+
+# -------------------------
+# Estimand from score core
+# -------------------------
+cw_est <- function(core, A, keep = NULL) {
+  if (!inherits(core, "cw_core")) .stop("core must be from cw_core().")
+  A <- as.integer(A)
+  if (length(A) != length(core$S)) .stop("A must have length equal to number of clusters")
+  
+  keep_mask <- rep(TRUE, length(core$S))
+  if (!is.null(keep)) {
+    m <- match(as.character(keep), as.character(core$cluster_levels))
+    if (any(is.na(m))) .stop("Unknown keep clusters: ", paste(keep[is.na(m)], collapse = ", "))
+    keep_mask <- rep(FALSE, length(core$S)); keep_mask[m] <- TRUE
+  }
+  
+  idx1 <- which(A == 1L & keep_mask)
+  idx0 <- which(A == 0L & keep_mask)
+  if (length(idx1) < 1 || length(idx0) < 1) .stop("Need >=1 treated and >=1 control cluster after filtering.")
+  
+  n1 <- sum(core$N[idx1]); n0 <- sum(core$N[idx0])
+  denom <- n1 * n0
+  if (denom <= 0) .stop("No treated/control subjects after filtering.")
+  
+  WLdiff <- sum(core$S[idx1])
+  WD <- WLdiff / denom
+  Tties <- sum(core$Tmat[idx1, idx0, drop = FALSE])
+  pi_tie <- Tties / denom
+  
+  est <- .est_from_WD_tie(WD, pi_tie)
+  est$n1 <- n1; est$n0 <- n0; est$denom <- denom
+  est$M1 <- length(idx1); est$M0 <- length(idx0)
+  est
+}
+
+# ============================================================
+# Six tests (short names)
+# ============================================================
+
+# 1) Wald (cluster-score; delta from Var(WD))
+#    For WR/WO: inference on log-scale via delta holding pi_tie fixed.
+cw_wald_score <- function(data = NULL, core = NULL,
+                          cluster = NULL, subject = NULL, trt = NULL, time = NULL, status = NULL,
+                          A = NULL,
+                          estimand = c("WD","WR","WO","DOOR"),
+                          null = NULL,
+                          alternative = c("two.sided","greater","less"),
+                          use_t = TRUE,
+                          keep = NULL,
+                          strict = TRUE) {
+  
+  estimand <- .match(estimand, c("WD","WR","WO","DOOR"))
+  alternative <- .match(alternative, c("two.sided","greater","less"))
+  
+  if (is.null(core)) {
+    if (is.null(data)) .stop("Provide core= or data=.")
+    core <- cw_core(data, cluster, subject, time, status, strict = strict)
+  } else if (!inherits(core, "cw_core")) .stop("core must be 'cw_core'.")
+  
+  if (is.null(A)) {
+    if (is.null(data) || is.null(cluster) || is.null(trt)) .stop("Need data, cluster, trt to derive A.")
+    A <- cw_A(data, cluster, trt)
+  }
+  
+  est <- cw_est(core, A, keep = keep)
+  if (is.null(null)) null <- .null0(estimand)
+  
+  # kept clusters
+  keep_mask <- rep(TRUE, length(core$S))
+  if (!is.null(keep)) {
+    m <- match(as.character(keep), as.character(core$cluster_levels))
+    keep_mask <- rep(FALSE, length(core$S)); keep_mask[m] <- TRUE
+  }
+  idx1 <- which(A == 1L & keep_mask)
+  idx0 <- which(A == 0L & keep_mask)
+  
+  M1 <- length(idx1); M0 <- length(idx0); M <- M1 + M0
+  if (M1 < 2 || M0 < 2) .stop("Need at least 2 clusters per arm for Wald (cluster-score).")
+  
+  q <- M1 / M
+  v1 <- stats::var(core$S[idx1])
+  v0 <- stats::var(core$S[idx0])
+  
+  varWD <- ((M * q * (1 - q) / est$denom)^2) * (v1 / (q * M) + v0 / ((1 - q) * M))
+  
+  # --- Branch: WR/WO log-scale ---
+  if (estimand %in% c("WR","WO")) {
+    
+    tau_hat <- est[[estimand]]
+    df <- if (isTRUE(use_t)) (M - 2) else NULL
+    
+    if (!is.finite(tau_hat) || tau_hat <= 0) {
+      se <- NA_real_; stat <- NA_real_; p <- NA_real_
+      ci_lo <- NA_real_; ci_hi <- NA_real_
+    } else {
+      log_tau <- log(tau_hat)
+      null_log <- if (is.null(null)) 0 else log(null)
+      
+      dlog <- if (estimand == "WO") .dlogWO_dWD(est$WD) else .dlogWR_dWD(est$WD, est$pi_tie)
+      varLog <- (dlog^2) * varWD
+      se <- sqrt(varLog)  # SE on log-scale
+      
+      stat <- (log_tau - null_log) / se
+      p <- .p_from_stat(stat, alternative, df)
+      
+      zcrit <- .crit_val(alpha = 0.05, alternative = alternative, df = df)
+      lo_log <- log_tau - zcrit * se
+      hi_log <- log_tau + zcrit * se
+      ci_lo <- exp(lo_log)
+      ci_hi <- exp(hi_log)
+    }
+    
+    out <- list(
+      method = "Wald (cluster-score; log-scale for ratios)",
+      estimand = estimand, null = null, alternative = alternative,
+      estimate = tau_hat,
+      se = se, statistic = stat,
+      df = if (is.null(df)) NA_real_ else df,
+      p_value = p,
+      ci_lo = ci_lo, ci_hi = ci_hi,
+      se_scale = "log",
+      details = list(M = M, M1 = M1, M0 = M0, q = q, est = est, varWD = varWD)
+    )
+    class(out) <- "cw_test"
+    return(out)
+  }
+  
+  # --- Native-scale WD / DOOR ---
+  varTau <- .delta_var_from_varWD(varWD, est$WD, est$pi_tie, estimand)
+  se <- sqrt(varTau)
+  
+  stat <- (est[[estimand]] - null) / se
+  df <- if (isTRUE(use_t)) (M - 2) else NULL
+  p <- .p_from_stat(stat, alternative, df)
+  
+  zcrit <- .crit_val(alpha = 0.05, alternative = alternative, df = df)
+  ci_lo <- est[[estimand]] - zcrit * se
+  ci_hi <- est[[estimand]] + zcrit * se
+  
+  out <- list(method = "Wald (cluster-score)",
+              estimand = estimand, null = null, alternative = alternative,
+              estimate = est[[estimand]], se = se, statistic = stat,
+              df = if (is.null(df)) NA_real_ else df, p_value = p,
+              ci_lo = ci_lo, ci_hi = ci_hi,
+              se_scale = "native",
+              details = list(M = M, M1 = M1, M0 = M0, q = q, est = est, varWD = varWD))
+  class(out) <- "cw_test"
+  out
+}
+
+# 2) Wald (projection; Zhang–Jeong covariance for (pi_win, pi_loss))
+#    For WR/WO: inference on log-scale, treating pi_tie fixed.
+cw_wald_proj <- function(data = NULL, core_tc = NULL,
+                         cluster = NULL, subject = NULL, trt = NULL, time = NULL, status = NULL,
+                         estimand = c("WD","WR","WO","DOOR"),
+                         null = NULL,
+                         alternative = c("two.sided","greater","less"),
+                         use_t = TRUE,
+                         keep = NULL,
+                         strict = TRUE) {
+  
+  estimand <- .match(estimand, c("WD","WR","WO","DOOR"))
+  alternative <- .match(alternative, c("two.sided","greater","less"))
+  
+  if (!is.null(keep)) {
+    if (is.null(data)) .stop("keep is supported only when data is provided.")
+    data <- data[data[[cluster]] %in% keep, , drop = FALSE]
+    core_tc <- NULL
+  }
+  
+  if (is.null(core_tc)) {
+    if (is.null(data)) .stop("Provide core_tc= or data=.")
+    core_tc <- cw_core_tc(data, cluster, subject, trt, time, status, strict = strict)
+  } else if (!inherits(core_tc, "cw_core_tc")) .stop("core_tc must be 'cw_core_tc'.")
+  
+  if (is.null(null)) null <- .null0(estimand)
+  
+  denom <- core_tc$n1 * core_tc$n0
+  pi_win  <- core_tc$W / denom
+  pi_loss <- core_tc$L / denom
+  WD <- pi_win - pi_loss
+  pi_tie <- core_tc$T / denom
+  
+  tau_hat <- switch(estimand,
+                    WD   = WD,
+                    WR   = if (pi_win > 0 && pi_loss > 0) pi_win/pi_loss else NA_real_,
+                    WO   = if ((pi_win + 0.5*pi_tie) > 0 && (pi_loss + 0.5*pi_tie) > 0)
+                      (pi_win + 0.5*pi_tie)/(pi_loss + 0.5*pi_tie) else NA_real_,
+                    DOOR = pi_win + 0.5*pi_tie)
+  
+  Acl <- as.integer(core_tc$A_clust)
+  Ncl <- as.integer(core_tc$N_clust)
+  M1 <- sum(Acl == 1L); M0 <- sum(Acl == 0L)
+  if (M1 < 2 || M0 < 2) .stop("Need at least 2 clusters per arm for projection covariance.")
+  
+  # aggregate subject-level counts into cluster-level sums needed for G_i
+  subj_clust <- as.integer(core_tc$subj_cluster)  # 1..C
+  subj_trt   <- as.integer(core_tc$subj_trt)      # 0/1
+  
+  SW <- SL <- CW <- CL <- numeric(length(Ncl))
+  
+  tw <- core_tc$t_win
+  tl <- core_tc$t_loss
+  cw <- core_tc$c_twin
+  cl <- core_tc$c_tloss
+  
+  for (s in seq_along(subj_clust)) {
+    c <- subj_clust[s]
+    if (subj_trt[s] == 1L) {
+      SW[c] <- SW[c] + tw[s]
+      SL[c] <- SL[c] + tl[s]
+    } else {
+      CW[c] <- CW[c] + cw[s]
+      CL[c] <- CL[c] + cl[s]
+    }
+  }
+  
+  # G_i = (G_i^win, G_i^loss)
+  G <- cbind(
+    ifelse(Acl == 1L, SW / core_tc$n0 - Ncl * pi_win,
+           CW / core_tc$n1 - Ncl * pi_win),
+    ifelse(Acl == 1L, SL / core_tc$n0 - Ncl * pi_loss,
+           CL / core_tc$n1 - Ncl * pi_loss)
+  )
+  
+  Sigma1 <- stats::cov(G[Acl == 1L, , drop = FALSE])
+  Sigma0 <- stats::cov(G[Acl == 0L, , drop = FALSE])
+  
+  Nbar1 <- mean(Ncl[Acl == 1L])
+  Nbar0 <- mean(Ncl[Acl == 0L])
+  
+  Sigma_U  <- (Nbar0^2 / M1) * Sigma1 + (Nbar1^2 / M0) * Sigma0
+  Sigma_pi <- Sigma_U / (Nbar1 * Nbar0)^2
+  
+  df <- if (isTRUE(use_t)) (M1 + M0 - 2) else NULL
+  
+  # --- WR/WO log-scale branch ---
+  if (estimand %in% c("WR","WO")) {
+    
+    if (!is.finite(tau_hat) || tau_hat <= 0) {
+      se <- NA_real_; stat <- NA_real_; p <- NA_real_
+      ci_lo <- NA_real_; ci_hi <- NA_real_
+    } else {
+      
+      if (estimand == "WR") {
+        if (pi_win <= 0 || pi_loss <= 0) .stop("Invalid pi_win/pi_loss for log WR.")
+        tau_log <- log(pi_win) - log(pi_loss)
+        grad <- c(1/pi_win, -1/pi_loss)
+        null_log <- if (is.null(null)) 0 else log(null)
+      } else {
+        c0 <- 0.5 * pi_tie  # treat pi_tie fixed
+        if ((pi_win + c0) <= 0 || (pi_loss + c0) <= 0) .stop("Invalid terms for log WO.")
+        tau_log <- log(pi_win + c0) - log(pi_loss + c0)
+        grad <- c(1/(pi_win + c0), -1/(pi_loss + c0))
+        null_log <- if (is.null(null)) 0 else log(null)
+      }
+      
+      varLog <- as.numeric(t(grad) %*% Sigma_pi %*% grad)
+      se <- sqrt(varLog)
+      
+      stat <- (tau_log - null_log) / se
+      p <- .p_from_stat(stat, alternative, df)
+      
+      zcrit <- .crit_val(alpha = 0.05, alternative = alternative, df = df)
+      ci_lo <- exp(tau_log - zcrit * se)
+      ci_hi <- exp(tau_log + zcrit * se)
+    }
+    
+    out <- list(method = "Wald (projection; log-scale for ratios)",
+                estimand = estimand, null = null, alternative = alternative,
+                estimate = tau_hat, se = se, statistic = stat,
+                df = if (is.null(df)) NA_real_ else df, p_value = p,
+                ci_lo = ci_lo, ci_hi = ci_hi,
+                se_scale = "log",
+                details = list(pi = c(pi_win=pi_win, pi_loss=pi_loss, pi_tie=pi_tie),
+                               Sigma_pi = Sigma_pi, M1 = M1, M0 = M0,
+                               Nbar1 = Nbar1, Nbar0 = Nbar0))
+    class(out) <- "cw_test"
+    return(out)
+  }
+  
+  # --- Native-scale gradient for WD/DOOR ---
+  grad <- switch(estimand,
+                 WD   = c(1, -1),
+                 DOOR = 0.5 * c(1, -1),
+                 WO   = { d <- 2/(1 - WD)^2; d * c(1, -1) },
+                 WR   = c(1/pi_loss, -pi_win/(pi_loss^2)))
+  
+  varTau <- as.numeric(t(grad) %*% Sigma_pi %*% grad)
+  se <- sqrt(varTau)
+  
+  stat <- (tau_hat - null) / se
+  p <- .p_from_stat(stat, alternative, df)
+  
+  zcrit <- .crit_val(alpha = 0.05, alternative = alternative, df = df)
+  ci_lo <- tau_hat - zcrit * se
+  ci_hi <- tau_hat + zcrit * se
+  
+  out <- list(method = "Wald (projection)",
+              estimand = estimand, null = null, alternative = alternative,
+              estimate = tau_hat, se = se, statistic = stat,
+              df = if (is.null(df)) NA_real_ else df, p_value = p,
+              ci_lo = ci_lo, ci_hi = ci_hi,
+              se_scale = "native",
+              details = list(pi = c(pi_win=pi_win, pi_loss=pi_loss, pi_tie=pi_tie),
+                             Sigma_pi = Sigma_pi, grad = grad,
+                             M1 = M1, M0 = M0, Nbar1 = Nbar1, Nbar0 = Nbar0))
+  class(out) <- "cw_test"
+  out
+}
+
+# 3) Wald (delete-one-cluster jackknife SE)
+#     For WR/WO: jackknife on log-scale (log-jackknife), then exp CI.
+cw_wald_jk <- function(data = NULL, core = NULL,
+                       cluster = NULL, subject = NULL, trt = NULL, time = NULL, status = NULL,
+                       A = NULL,
+                       estimand = c("WD","WR","WO","DOOR"),
+                       null = NULL,
+                       alternative = c("two.sided","greater","less"),
+                       use_t = TRUE,
+                       keep = NULL,
+                       strict = TRUE) {
+  
+  estimand <- .match(estimand, c("WD","WR","WO","DOOR"))
+  alternative <- .match(alternative, c("two.sided","greater","less"))
+  if (is.null(null)) null <- .null0(estimand)
+  
+  if (is.null(core)) {
+    if (is.null(data)) .stop("Provide core= or data=.")
+    core <- cw_core(data, cluster, subject, time, status, strict = strict)
+  } else if (!inherits(core, "cw_core")) .stop("core must be 'cw_core'.")
+  
+  if (is.null(A)) {
+    if (is.null(data) || is.null(cluster) || is.null(trt)) .stop("Need data, cluster, trt to derive A.")
+    A <- cw_A(data, cluster, trt)
+  }
+  A <- as.integer(A)
+  
+  if (is.null(core$Umat) || is.null(core$Tmat)) .stop("core must contain Umat and Tmat.")
+  
+  # ---- keep filter ----
+  keep_mask <- rep(TRUE, length(core$N))
+  if (!is.null(keep)) {
+    m <- match(as.character(keep), as.character(core$cluster_levels))
+    if (any(is.na(m))) .stop("Unknown keep clusters: ", paste(keep[is.na(m)], collapse = ", "))
+    keep_mask <- rep(FALSE, length(core$N)); keep_mask[m] <- TRUE
+  }
+  kept <- which(keep_mask)
+  
+  A0 <- A[kept]
+  N0 <- as.integer(core$N[kept])
+  U  <- core$Umat[kept, kept, drop = FALSE]
+  Tm <- core$Tmat[kept, kept, drop = FALSE]
+  
+  M <- length(kept)
+  if (M < 3) .stop("Need at least 3 kept clusters for jackknife.")
+  idx1 <- which(A0 == 1L)
+  idx0 <- which(A0 == 0L)
+  M1 <- length(idx1); M0 <- length(idx0)
+  if (M1 < 1 || M0 < 1) .stop("Need at least 1 treated and 1 control cluster among kept.")
+  
+  n1 <- sum(N0[idx1])
+  n0 <- sum(N0[idx0])
+  denom_tot <- n1 * n0
+  if (denom_tot <= 0) .stop("No treated/control subjects after filtering.")
+  
+  # full-sample totals (treated vs control orientation)
+  WL_tot <- sum(U[idx1, idx0, drop = FALSE])
+  T_tot  <- sum(Tm[idx1, idx0, drop = FALSE])
+  
+  tau_hat <- .tau_from_totals(WL_tot, T_tot, denom_tot, estimand)
+  
+  # ---- leave-one-out tau_{(-i)} ----
+  tau_lo <- rep(NA_real_, M)
+  
+  for (ii in seq_len(M)) {
+    if (A0[ii] == 1L) {
+      n1_i <- n1 - N0[ii]
+      n0_i <- n0
+      denom_i <- n1_i * n0_i
+      if (denom_i <= 0) next
+      
+      WL_i <- WL_tot - sum(U[ii, idx0, drop = TRUE])
+      T_i  <- T_tot  - sum(Tm[ii, idx0, drop = TRUE])
+      tau_lo[ii] <- .tau_from_totals(WL_i, T_i, denom_i, estimand)
+      
+    } else {
+      n1_i <- n1
+      n0_i <- n0 - N0[ii]
+      denom_i <- n1_i * n0_i
+      if (denom_i <= 0) next
+      
+      WL_i <- WL_tot - sum(U[idx1, ii, drop = TRUE])
+      T_i  <- T_tot  - sum(Tm[idx1, ii, drop = TRUE])
+      tau_lo[ii] <- .tau_from_totals(WL_i, T_i, denom_i, estimand)
+    }
+  }
+  
+  df <- if (isTRUE(use_t)) (M - 1) else NULL
+  zcrit <- .crit_val(alpha = 0.05, alternative = alternative, df = df)
+  
+  # --- WR/WO: log-jackknife ---
+  if (estimand %in% c("WR","WO")) {
+    if (!is.finite(tau_hat) || tau_hat <= 0 || any(!is.finite(tau_lo)) || any(tau_lo <= 0)) {
+      se <- NA_real_; stat <- NA_real_; p <- NA_real_
+      ci_lo <- NA_real_; ci_hi <- NA_real_
+    } else {
+      g_hat <- log(tau_hat)
+      g_lo  <- log(tau_lo)
+      
+      v <- (M - 1) / M * sum((g_lo - mean(g_lo))^2)
+      se <- sqrt(v)  # SE on log-scale
+      
+      null_log <- if (is.null(null)) 0 else log(null)
+      stat <- (g_hat - null_log) / se
+      p <- .p_from_stat(stat, alternative, df)
+      
+      ci_lo <- exp(g_hat - zcrit * se)
+      ci_hi <- exp(g_hat + zcrit * se)
+    }
+    
+    out <- list(method = "Wald (jackknife SE; log-scale for ratios)",
+                estimand = estimand, null = null, alternative = alternative,
+                estimate = tau_hat, se = se, statistic = stat,
+                df = if (is.null(df)) NA_real_ else df, p_value = p,
+                ci_lo = ci_lo, ci_hi = ci_hi,
+                se_scale = "log",
+                details = list(tau_lo = tau_lo, kept = core$cluster_levels[kept],
+                               M = M, M1 = M1, M0 = M0,
+                               n1 = n1, n0 = n0, WL_tot = WL_tot, T_tot = T_tot))
+    class(out) <- "cw_test"
+    return(out)
+  }
+  
+  # --- Native-scale jackknife (WD/DOOR) ---
+  x <- tau_lo[is.finite(tau_lo)]
+  if (length(x) < 2) {
+    out <- list(method = "Wald (jackknife SE; pooled)",
+                estimand = estimand, null = null, alternative = alternative,
+                estimate = tau_hat, se = NA_real_, statistic = NA_real_,
+                df = if (is.null(df)) NA_real_ else df, p_value = NA_real_,
+                ci_lo = NA_real_, ci_hi = NA_real_,
+                se_scale = "native",
+                details = list(message = "Insufficient finite leave-one-out estimates.",
+                               tau_lo = tau_lo, kept = core$cluster_levels[kept],
+                               M = M, M1 = M1, M0 = M0))
+    class(out) <- "cw_test"
+    return(out)
+  }
+  
+  v <- (M - 1) / M * sum((x - mean(x))^2)
+  se <- sqrt(v)
+  
+  stat <- (tau_hat - null) / se
+  p <- .p_from_stat(stat, alternative, df)
+  
+  ci_lo <- tau_hat - zcrit * se
+  ci_hi <- tau_hat + zcrit * se
+  
+  out <- list(method = "Wald (jackknife SE; pooled)",
+              estimand = estimand, null = null, alternative = alternative,
+              estimate = tau_hat, se = se, statistic = stat,
+              df = if (is.null(df)) NA_real_ else df, p_value = p,
+              ci_lo = ci_lo, ci_hi = ci_hi,
+              se_scale = "native",
+              details = list(tau_lo = tau_lo, kept = core$cluster_levels[kept],
+                             M = M, M1 = M1, M0 = M0,
+                             n1 = n1, n0 = n0, WL_tot = WL_tot, T_tot = T_tot))
+  class(out) <- "cw_test"
+  out
+}
+
+# 4) Permutation (Fisher sharp-null; recompute estimand under permuted A)
+cw_perm <- function(data = NULL, core = NULL,
+                    cluster = NULL, subject = NULL, trt = NULL, time = NULL, status = NULL,
+                    A = NULL,
+                    estimand = c("WD","WR","WO","DOOR"),
+                    null = NULL,
+                    alternative = c("two.sided","greater","less"),
+                    B = 2000L,
+                    seed = NULL,
+                    keep = NULL,
+                    strict = TRUE) {
+  estimand <- .match(estimand, c("WD","WR","WO","DOOR"))
+  alternative <- .match(alternative, c("two.sided","greater","less"))
+  B <- as.integer(B)
+  if (B < 1) .stop("B must be >= 1")
+  if (!is.null(seed)) set.seed(seed)
+  
+  if (is.null(core)) {
+    if (is.null(data)) .stop("Provide core= or data=.")
+    core <- cw_core(data, cluster, subject, time, status, strict = strict)
+  } else if (!inherits(core, "cw_core")) .stop("core must be 'cw_core'.")
+  
+  if (is.null(A)) {
+    if (is.null(data) || is.null(cluster) || is.null(trt)) .stop("Need data, cluster, trt to derive A.")
+    A <- cw_A(data, cluster, trt)
+  } else A <- as.integer(A)
+  
+  if (is.null(null)) null <- .null0(estimand)
+  
+  keep_mask <- rep(TRUE, length(core$S))
+  if (!is.null(keep)) {
+    m <- match(as.character(keep), as.character(core$cluster_levels))
+    keep_mask <- rep(FALSE, length(core$S)); keep_mask[m] <- TRUE
+  }
+  kept <- which(keep_mask)
+  
+  est_obs <- cw_est(core, A, keep = keep)
+  obs <- est_obs[[estimand]]
+  
+  M1 <- sum(A[kept] == 1L)
+  M  <- length(kept)
+  if (M1 < 1 || M1 > (M - 1)) .stop("Need >=1 treated and >=1 control cluster among kept.")
+  
+  perm_vals <- numeric(B)
+  for (b in seq_len(B)) {
+    Aperm <- integer(length(A))
+    Aperm[sample(kept, M1, replace = FALSE)] <- 1L
+    est_b <- cw_est(core, Aperm, keep = keep)
+    perm_vals[b] <- est_b[[estimand]]
+  }
+  
+  if (alternative == "two.sided") {
+    p <- (1 + sum(abs(perm_vals - null) >= abs(obs - null))) / (1 + B)
+  } else if (alternative == "greater") {
+    p <- (1 + sum((perm_vals - null) >= (obs - null))) / (1 + B)
+  } else {
+    p <- (1 + sum((perm_vals - null) <= (obs - null))) / (1 + B)
+  }
+  
+  out <- list(method = "Permutation (Fisher)",
+              estimand = estimand, null = null, alternative = alternative,
+              estimate = obs, se = NA_real_, statistic = NA_real_, df = NA_real_, p_value = p,
+              ci_lo = NA_real_, ci_hi = NA_real_,
+              se_scale = NA_character_,
+              details = list(B = B, seed = seed, perm_vals = perm_vals))
+  class(out) <- "cw_test"
+  out
+}
+
+# 5) Score randomization (FS-type statistic; targets WD)
+#    For WR/WO: reports SE/CI on log-scale via delta holding pi_tie fixed.
+cw_score <- function(data = NULL, core = NULL,
+                     cluster = NULL, subject = NULL, trt = NULL, time = NULL, status = NULL,
+                     A = NULL,
+                     estimand = c("WD","WR","WO","DOOR"),
+                     null = NULL,
+                     alternative = c("two.sided","greater","less"),
+                     use_t = FALSE,
+                     B = 0L,
+                     seed = NULL,
+                     keep = NULL,
+                     strict = TRUE) {
+  
+  estimand <- match.arg(estimand, c("WD","WR","WO","DOOR"))
+  alternative <- .match(alternative, c("two.sided","greater","less"))
+  B <- as.integer(B)
+  if (B < 0) .stop("B must be >= 0")
+  if (!is.null(seed)) set.seed(seed)
+  
+  if (is.null(core)) {
+    if (is.null(data)) .stop("Provide core= or data=.")
+    core <- cw_core(data, cluster, subject, time, status, strict = strict)
+  } else if (!inherits(core, "cw_core")) .stop("core must be 'cw_core'.")
+  
+  if (is.null(A)) {
+    if (is.null(data) || is.null(cluster) || is.null(trt)) .stop("Need data, cluster, trt to derive A.")
+    A <- cw_A(data, cluster, trt)
+  } else {
+    A <- as.integer(A)
+  }
+  
+  # ---- pull cluster-level inputs ----
+  S_all <- core$S
+  N_all <- core$N
+  if (is.null(N_all)) N_all <- core$N_clust
+  Tmat  <- core$Tmat
+  if (is.null(S_all) || is.null(N_all) || is.null(Tmat)) .stop("core must contain S, N (or N_clust), and Tmat.")
+  
+  # ---- keep filter ----
+  keep_mask <- rep(TRUE, length(S_all))
+  if (!is.null(keep)) {
+    m <- match(as.character(keep), as.character(core$cluster_levels))
+    if (any(is.na(m))) .stop("Unknown keep: ", paste(keep[is.na(m)], collapse = ", "))
+    keep_mask <- rep(FALSE, length(S_all)); keep_mask[m] <- TRUE
+  }
+  kept <- which(keep_mask)
+  
+  S <- as.numeric(S_all[kept])
+  A0 <- as.integer(A[kept])
+  N  <- as.integer(N_all[kept])
+  
+  M <- length(A0)
+  M1 <- sum(A0 == 1L)
+  if (M1 < 1 || M1 > (M - 1)) .stop("Need at least 1 treated and 1 control cluster among kept.")
+  q <- M1 / M
+  
+  # ---- score statistic (original FS-type) ----
+  denom_score <- sqrt(q * (1 - q) * M / (M - 1) * sum(S^2))
+  stat_score  <- sum((A0 - q) * S) / denom_score
+  
+  df <- if (isTRUE(use_t)) (M - 2) else NULL
+  p_ref <- .p_from_stat(stat_score, alternative, df)
+  
+  p_perm <- NA_real_
+  if (B > 0) {
+    z_perm <- replicate(B, {
+      Aperm <- integer(M); Aperm[sample.int(M, M1)] <- 1L
+      sum((Aperm - q) * S) / denom_score
+    })
+    if (alternative == "two.sided") p_perm <- (1 + sum(abs(z_perm) >= abs(stat_score))) / (1 + B)
+    if (alternative == "greater")   p_perm <- (1 + sum(z_perm >= stat_score)) / (1 + B)
+    if (alternative == "less")      p_perm <- (1 + sum(z_perm <= stat_score)) / (1 + B)
+  }
+  
+  # =========================================================
+  # Plug-in WD and pi_tie from the core (treated fixed for delta)
+  # =========================================================
+  idx1 <- which(A0 == 1L)
+  idx0 <- which(A0 == 0L)
+  n1 <- sum(N[idx1])
+  n0 <- sum(N[idx0])
+  denom_pairs <- n1 * n0
+  if (denom_pairs <= 0) .stop("No treated/control subjects after filtering.")
+  
+  WD_hat <- sum(S[idx1]) / denom_pairs
+  T_hat  <- sum(Tmat[kept, kept, drop = FALSE][idx1, idx0, drop = FALSE])
+  pi_tie_hat <- T_hat / denom_pairs
+  
+  a <- 1 - pi_tie_hat
+  pi_win_hat  <- 0.5 * (a + WD_hat)
+  pi_loss_hat <- 0.5 * (a - WD_hat)
+  
+  tau_hat <- switch(estimand,
+                    WD   = WD_hat,
+                    DOOR = 0.5 * (1 + WD_hat),
+                    WO   = (1 + WD_hat) / (1 - WD_hat),
+                    WR   = if (pi_win_hat > 0 && pi_loss_hat > 0) pi_win_hat / pi_loss_hat else NA_real_)
+  
+  if (is.null(null)) {
+    null <- switch(estimand,
+                   WD   = 0,
+                   WR   = 1,
+                   WO   = 1,
+                   DOOR = 0.5)
+  }
+  
+  # =========================================================
+  # "Score-calibrated" SE for WD, then delta to requested scale
+  # =========================================================
+  # denom_score is sqrt(q(1-q) M/(M-1) * sum S^2)
+  # stat_score = sum((A-q)S) / denom_score
+  # A standard error for WD induced by this calibration:
+  #   se_WD = denom_score / (n1*n0)   (matches your earlier implementation)
+  se_WD <- denom_score / denom_pairs
+  
+  # critical value for CI (same alpha=0.05 convention throughout)
+  zcrit <- .crit_val(alpha = 0.05, alternative = alternative, df = df)
+  
+  # ---- default outputs ----
+  se_tau   <- NA_real_
+  stat_tau <- NA_real_
+  ci_lo    <- NA_real_
+  ci_hi    <- NA_real_
+  se_scale <- "native"
+  
+  # =========================================================
+  # Branch: WR / WO => inference on log scale (pi_tie fixed)
+  # =========================================================
+  if (estimand %in% c("WR","WO")) {
+    
+    if (!is.finite(tau_hat) || tau_hat <= 0) {
+      
+      se_tau   <- NA_real_
+      stat_tau <- NA_real_
+      ci_lo    <- NA_real_
+      ci_hi    <- NA_real_
+      se_scale <- "log"
+      
+    } else {
+      
+      log_tau  <- log(tau_hat)
+      null_log <- if (is.null(null)) 0 else log(null)
+      
+      dlog <- if (estimand == "WO") {
+        .dlogWO_dWD(WD_hat)
+      } else {
+        .dlogWR_dWD(WD_hat, pi_tie_hat)
+      }
+      
+      # delta: Var(log tau) ≈ (d log tau / d WD)^2 * Var(WD)
+      # treating pi_tie fixed and using se_WD as calibration for WD
+      se_tau <- abs(dlog) * se_WD
+      se_scale <- "log"
+      
+      stat_tau <- (log_tau - null_log) / se_tau
+      
+      # CI on log-scale, then back-transform
+      ci_lo <- exp(log_tau - zcrit * se_tau)
+      ci_hi <- exp(log_tau + zcrit * se_tau)
+    }
+    
+    out <- list(
+      method = "Score randomization",
+      estimand = estimand,
+      null = null,
+      alternative = alternative,
+      estimate = tau_hat,
+      se = se_tau,                 # SE on log-scale for WR/WO
+      statistic = stat_tau,
+      df = if (is.null(df)) NA_real_ else df,
+      p_value = if (B > 0) p_perm else p_ref,
+      ci_lo = ci_lo, ci_hi = ci_hi,
+      se_scale = se_scale,
+      details = list(
+        B = B, seed = seed,
+        p_ref = p_ref, p_perm = p_perm,
+        stat_score = stat_score,
+        WD_hat = WD_hat,
+        pi_tie_hat = pi_tie_hat,
+        n1 = n1, n0 = n0, M = M, M1 = M1
+      )
+    )
+    class(out) <- "cw_test"
+    return(out)
+  }
+  
+  # =========================================================
+  # Branch: WD / DOOR => native-scale inference
+  # =========================================================
+  if (estimand == "WD") {
+    se_tau <- se_WD
+    stat_tau <- (tau_hat - null) / se_tau
+    ci_lo <- tau_hat - zcrit * se_tau
+    ci_hi <- tau_hat + zcrit * se_tau
+    se_scale <- "native"
+  } else if (estimand == "DOOR") {
+    # DOOR = 0.5*(1+WD)  => d/dWD DOOR = 0.5
+    se_tau <- 0.5 * se_WD
+    stat_tau <- (tau_hat - null) / se_tau
+    ci_lo <- tau_hat - zcrit * se_tau
+    ci_hi <- tau_hat + zcrit * se_tau
+    se_scale <- "native"
+  } else {
+    # should never happen because WR/WO returned above
+    se_tau <- NA_real_
+    stat_tau <- NA_real_
+    ci_lo <- NA_real_
+    ci_hi <- NA_real_
+    se_scale <- "native"
+  }
+  
+  out <- list(
+    method = "Score randomization",
+    estimand = estimand,
+    null = null,
+    alternative = alternative,
+    estimate = tau_hat,
+    se = se_tau,
+    statistic = stat_tau,
+    df = if (is.null(df)) NA_real_ else df,
+    p_value = if (B > 0) p_perm else p_ref,
+    ci_lo = ci_lo, ci_hi = ci_hi,
+    se_scale = se_scale,
+    details = list(
+      B = B, seed = seed,
+      p_ref = p_ref, p_perm = p_perm,
+      stat_score = stat_score,
+      WD_hat = WD_hat,
+      pi_tie_hat = pi_tie_hat,
+      n1 = n1, n0 = n0, M = M, M1 = M1
+    )
+  )
+  class(out) <- "cw_test"
+  out
+}
+
+# 6) Jackknife empirical likelihood (JEL) -- POOLED one-sample version
+#    REVISION: for WR/WO, run *log-scale* pooled JEL:
+#      g = log(tau), null_g = log(null), pseudo-values on g-scale.
+#    Output estimate remains on native scale; statistic/p-value are for the log-scale test.
+cw_jel <- function(data = NULL, core = NULL,
+                   cluster = NULL, subject = NULL, trt = NULL, time = NULL, status = NULL,
+                   A = NULL,
+                   estimand = c("WD","WR","WO","DOOR"),
+                   null = NULL,
+                   keep = NULL,
+                   strict = TRUE) {
+  
+  estimand <- .match(estimand, c("WD","WR","WO","DOOR"))
+  if (is.null(null)) null <- .null0(estimand)
+  
+  if (is.null(core)) {
+    if (is.null(data)) .stop("Provide core= or data=.")
+    core <- cw_core(data, cluster, subject, time, status, strict = strict)
+  } else if (!inherits(core, "cw_core")) .stop("core must be 'cw_core'.")
+  
+  if (is.null(A)) {
+    if (is.null(data) || is.null(cluster) || is.null(trt)) .stop("Need data, cluster, trt to derive A.")
+    A <- cw_A(data, cluster, trt)
+  }
+  A <- as.integer(A)
+  
+  if (is.null(core$Umat) || is.null(core$Tmat)) .stop("core must contain Umat and Tmat.")
+  
+  # ---- keep filter ----
+  keep_mask <- rep(TRUE, length(core$N))
+  if (!is.null(keep)) {
+    m <- match(as.character(keep), as.character(core$cluster_levels))
+    if (any(is.na(m))) .stop("Unknown keep clusters: ", paste(keep[is.na(m)], collapse = ", "))
+    keep_mask <- rep(FALSE, length(core$N)); keep_mask[m] <- TRUE
+  }
+  kept <- which(keep_mask)
+  M <- length(kept)
+  if (M < 3) .stop("Need at least 3 kept clusters for JEL.")
+  
+  A0 <- A[kept]
+  N0 <- as.integer(core$N[kept])
+  U  <- core$Umat[kept, kept, drop = FALSE]
+  Tm <- core$Tmat[kept, kept, drop = FALSE]
+  
+  idx1 <- which(A0 == 1L)
+  idx0 <- which(A0 == 0L)
+  if (length(idx1) < 1 || length(idx0) < 1) .stop("Need treated and control clusters among kept.")
+  
+  n1 <- sum(N0[idx1])
+  n0 <- sum(N0[idx0])
+  denom_tot <- n1 * n0
+  if (denom_tot <= 0) .stop("No treated/control subjects after filtering.")
+  
+  WL_tot <- sum(U[idx1, idx0, drop = FALSE])
+  T_tot  <- sum(Tm[idx1, idx0, drop = FALSE])
+  
+  # native-scale estimate (what you report as "estimate")
+  tau_hat <- .tau_from_totals(WL_tot, T_tot, denom_tot, estimand)
+  
+  # ---- leave-one-out tau_{(-i)} on native scale ----
+  tau_lo <- rep(NA_real_, M)
+  for (ii in seq_len(M)) {
+    if (A0[ii] == 1L) {
+      n1_i <- n1 - N0[ii]
+      n0_i <- n0
+      denom_i <- n1_i * n0_i
+      if (denom_i <= 0) next
+      
+      WL_i <- WL_tot - sum(U[ii, idx0, drop = TRUE])
+      T_i  <- T_tot  - sum(Tm[ii, idx0, drop = TRUE])
+      tau_lo[ii] <- .tau_from_totals(WL_i, T_i, denom_i, estimand)
+      
+    } else {
+      n1_i <- n1
+      n0_i <- n0 - N0[ii]
+      denom_i <- n1_i * n0_i
+      if (denom_i <= 0) next
+      
+      WL_i <- WL_tot - sum(U[idx1, ii, drop = TRUE])
+      T_i  <- T_tot  - sum(Tm[idx1, ii, drop = TRUE])
+      tau_lo[ii] <- .tau_from_totals(WL_i, T_i, denom_i, estimand)
+    }
+  }
+  
+  # JEL needs all leave-one-out estimates finite
+  if (any(!is.finite(tau_lo))) {
+    out <- list(method="JEL (pooled)",
+                estimand=estimand, null=null, alternative="two.sided",
+                estimate=tau_hat, se=NA_real_, statistic=NA_real_, df=NA_real_, p_value=NA_real_,
+                ci_lo=NA_real_, ci_hi=NA_real_, se_scale=NA_character_,
+                details=list(message="Some leave-one-out estimates are not finite; JEL not computed.",
+                             kept=core$cluster_levels[kept],
+                             tau_lo=tau_lo))
+    class(out) <- "cw_test"
+    return(out)
+  }
+  
+  # =========================================================
+  # Choose working scale for EL constraint
+  #   - WD/DOOR: native tau
+  #   - WR/WO  : log(tau)
+  # =========================================================
+  use_log <- estimand %in% c("WR","WO")
+  
+  if (use_log) {
+    # require positivity for log
+    if (!is.finite(tau_hat) || tau_hat <= 0 || any(tau_lo <= 0)) {
+      out <- list(method="JEL (pooled; log-scale for ratios)",
+                  estimand=estimand, null=null, alternative="two.sided",
+                  estimate=tau_hat, se=NA_real_, statistic=NA_real_, df=NA_real_, p_value=NA_real_,
+                  ci_lo=NA_real_, ci_hi=NA_real_, se_scale="log",
+                  details=list(message="tau_hat and all tau_lo must be finite and > 0 for log-JEL.",
+                               kept=core$cluster_levels[kept],
+                               tau_hat=tau_hat, tau_lo=tau_lo))
+      class(out) <- "cw_test"
+      return(out)
+    }
+    if (!is.finite(null) || null <= 0) .stop("For WR/WO log-JEL, null must be finite and > 0.")
+    
+    g_hat <- log(tau_hat)
+    g_lo  <- log(tau_lo)
+    null_g <- log(null)
+    
+    # pooled jackknife pseudo-values on g-scale
+    g_pseudo <- M * g_hat - (M - 1) * g_lo
+    d <- g_pseudo - null_g
+    
+  } else {
+    # pooled jackknife pseudo-values on native scale
+    tau_pseudo <- M * tau_hat - (M - 1) * tau_lo
+    d <- tau_pseudo - null
+  }
+  
+  # convex hull / feasibility
+  if (!any(d > 0) || !any(d < 0)) {
+    out <- list(method = if (use_log) "JEL (pooled; log-scale for ratios)" else "JEL (pooled)",
+                estimand=estimand, null=null, alternative="two.sided",
+                estimate=tau_hat, se=NA_real_, statistic=Inf, df=1, p_value=0,
+                ci_lo=NA_real_, ci_hi=NA_real_, se_scale=if (use_log) "log" else NA_character_,
+                details=list(message="JEL constraint infeasible (all pseudo-values on one side of null on working scale).",
+                             d=d, kept=core$cluster_levels[kept],
+                             scale=if (use_log) "log" else "native"))
+    class(out) <- "cw_test"
+    return(out)
+  }
+  
+  # solve for lambda
+  lo <- -1 / max(d[d > 0]) + 1e-12
+  hi <- -1 / min(d[d < 0]) - 1e-12
+  f <- function(lam) sum(d / (1 + lam * d))
+  
+  lam <- tryCatch(stats::uniroot(f, lower = lo, upper = hi)$root,
+                  error = function(e) NA_real_)
+  
+  if (!is.finite(lam)) {
+    out <- list(method = if (use_log) "JEL (pooled; log-scale for ratios)" else "JEL (pooled)",
+                estimand=estimand, null=null, alternative="two.sided",
+                estimate=tau_hat, se=NA_real_, statistic=NA_real_, df=NA_real_, p_value=NA_real_,
+                ci_lo=NA_real_, ci_hi=NA_real_, se_scale=if (use_log) "log" else NA_character_,
+                details=list(message="Failed to solve for lambda in pooled JEL constraint.",
+                             lambda=lam, d=d, kept=core$cluster_levels[kept],
+                             scale=if (use_log) "log" else "native"))
+    class(out) <- "cw_test"
+    return(out)
+  }
+  
+  R <- 2 * sum(log(1 + lam * d))
+  p <- 1 - stats::pchisq(R, df = 1)
+  
+  out <- list(method = if (use_log) "JEL (pooled; log-scale for ratios)" else "JEL (pooled)",
+              estimand=estimand, null=null, alternative="two.sided",
+              estimate=tau_hat,
+              se=NA_real_,
+              statistic=R, df=1, p_value=p,
+              ci_lo=NA_real_, ci_hi=NA_real_,
+              se_scale=if (use_log) "log" else NA_character_,
+              details=list(R=R, lambda=lam, d=d,
+                           kept=core$cluster_levels[kept],
+                           M=M, n1=n1, n0=n0,
+                           tau_hat=tau_hat, tau_lo=tau_lo,
+                           scale=if (use_log) "log" else "native",
+                           # helpful for debugging ratios:
+                           g_hat=if (use_log) g_hat else NA_real_,
+                           null_g=if (use_log) null_g else NA_real_))
+  class(out) <- "cw_test"
+  out
+}
+
+
+# Wrapper
+cw_test <- function(method = c("wald_score","wald_proj","wald_jk","perm","score","jel"), ...) {
+  method <- .match(method, c("wald_score","wald_proj","wald_jk","perm","score","jel"))
+  switch(method,
+         wald_score = cw_wald_score(...),
+         wald_proj  = cw_wald_proj(...),
+         wald_jk    = cw_wald_jk(...),
+         perm       = cw_perm(...),
+         score      = cw_score(...),
+         jel        = cw_jel(...)
+  )
+}
+
+print.cw_test <- function(x, ...) {
+  cat("Method: ", x$method, "\n", sep = "")
+  if (!is.null(x$estimand) && !is.na(x$estimand) && nzchar(x$estimand))
+    cat("Estimand: ", x$estimand, "\n", sep = "")
+  if (!is.null(x$estimate) && is.finite(x$estimate))
+    cat("Estimate: ", format(x$estimate, digits = 6), "\n", sep = "")
+  if (!is.null(x$se) && is.finite(x$se)) {
+    cat("SE: ", format(x$se, digits = 6),
+        if (!is.null(x$se_scale) && nzchar(x$se_scale)) paste0(" (", x$se_scale, " scale)") else "",
+        "\n", sep = "")
+  }
+  if (!is.null(x$ci_lo) && !is.null(x$ci_hi) && is.finite(x$ci_lo) && is.finite(x$ci_hi))
+    cat("CI: [", format(x$ci_lo, digits = 6), ", ", format(x$ci_hi, digits = 6), "]\n", sep = "")
+  if (!is.null(x$statistic) && is.finite(x$statistic)) {
+    cat("Statistic: ", format(x$statistic, digits = 6),
+        if (!is.null(x$df) && is.finite(x$df) && x$method != "JEL (pooled)")
+          paste0(" (df=", x$df, ")") else "",
+        "\n", sep = "")
+  }
+  cat("p-value: ", format(x$p_value, digits = 6), "\n", sep = "")
+  invisible(x)
+}
+
+  

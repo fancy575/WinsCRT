@@ -1,0 +1,268 @@
+# ============================================================
+# dat_gen.R  —  generator + fitters for cluswin simulations
+# Assumes cluswin.R defines:
+#   cw_core(), cw_core_tc(), cw_test()
+# ============================================================
+
+# ---- dependencies ----
+if (!exists("cw_test", mode = "function")) {
+  if (!file.exists("cluswin_ori.R")) stop("cluswin_ori.R not found.", call. = FALSE)
+  source("cluswin_ori.R")
+}
+
+if (!requireNamespace("copula", quietly = TRUE)) {
+  stop("Package 'copula' is required. Install via install.packages('copula').", call. = FALSE)
+}
+library(copula)
+
+.stop <- function(...) stop(..., call. = FALSE)
+
+# ------------------------------------------------------------
+# Helper: shifted NegBin cluster sizes (>= Nmin)
+# ------------------------------------------------------------
+sim_N <- function(M, Nbar = 20, cvN = 0.3, Nmin = 5L) {
+  M <- as.integer(M); Nmin <- as.integer(Nmin)
+  if (cvN <= 0) return(pmax(Nmin, stats::rpois(M, Nbar)))
+  
+  mu0 <- Nbar - Nmin
+  if (!is.finite(mu0) || mu0 <= 0) .stop("Nbar must exceed Nmin.")
+  vtar <- (cvN * Nbar)^2
+  size <- if (vtar <= mu0) 1e8 else max(mu0^2 / (vtar - mu0), 1e-3)
+  
+  as.integer(Nmin + stats::rnbinom(M, size = size, mu = mu0))
+}
+
+# ------------------------------------------------------------
+# Helper: Gumbel copula via Marshall–Olkin positive stable
+# (avoid extra overhead; deterministic and fast)
+# eta >= 1; eta=1 => independence
+# Returns U1,U2 uniforms with Gumbel dependence
+# ------------------------------------------------------------
+gumbel_U2 <- function(n, eta) {
+  if (eta <= 1) return(list(U1 = stats::runif(n), U2 = stats::runif(n)))
+  
+  alpha <- 1 / eta
+  Uang <- stats::runif(n, 0, pi)
+  Wexp <- stats::rexp(n)
+  
+  V <- (sin(alpha * Uang) / (sin(Uang))^(1 / alpha)) *
+    (sin((1 - alpha) * Uang) / Wexp)^((1 - alpha) / alpha)
+  
+  E1 <- stats::rexp(n)
+  E2 <- stats::rexp(n)
+  U1 <- exp(- (E1 / V)^alpha)
+  U2 <- exp(- (E2 / V)^alpha)
+  
+  list(U1 = U1, U2 = U2)
+}
+
+# ------------------------------------------------------------
+# Main data generator (used by run_sim.R)
+# Semi-competing risks event log:
+#   st=1 nonfatal
+#   st=2 fatal (terminal)
+#   st=0 censor (terminal)
+# Nonfatal recorded only if T2 < min(T1, C)
+# Strict-compatible: no events after terminal time.
+# ------------------------------------------------------------
+sim_dat <- function(M, Nbar, cvN,
+                    a1, a2, eta, cens,
+                    q = 0.5,
+                    th1, th2,
+                    k1, l1, k2, l2,
+                    tau,
+                    Nmin = 5L,
+                    seed = NULL) {
+  
+  if (!is.null(seed)) set.seed(seed)
+  
+  M <- as.integer(M)
+  if (M < 2) .stop("M>=2 required.")
+  if (!is.finite(q) || q <= 0 || q >= 1) .stop("q must be in (0,1).")
+  if (!is.finite(Nbar) || Nbar <= Nmin) .stop("Nbar must exceed Nmin.")
+  if (!is.finite(cvN) || cvN < 0) .stop("cvN must be >= 0.")
+  if (!is.finite(a1) || a1 <= 0 || !is.finite(a2) || a2 <= 0) .stop("a1,a2 must be > 0.")
+  if (!is.finite(eta) || eta < 1) .stop("eta must be >= 1.")
+  if (!is.finite(cens) || cens < 0 || cens >= 1) .stop("cens must be in [0,1).")
+  if (!is.finite(k1) || k1 <= 0 || !is.finite(k2) || k2 <= 0) .stop("k1,k2 must be > 0.")
+  if (!is.finite(l1) || l1 <= 0 || !is.finite(l2) || l2 <= 0) .stop("l1,l2 must be > 0.")
+  if (!is.finite(tau) || tau <= 0) .stop("tau must be > 0.")
+  
+  # ---- treatment: exact treated cluster count ----
+  M1 <- as.integer(round(q * M))
+  M1 <- max(1L, min(M - 1L, M1))
+  Acl <- integer(M)
+  Acl[sample.int(M, M1, replace = FALSE)] <- 1L
+  
+  # ---- cluster sizes ----
+  Ni <- sim_N(M, Nbar = Nbar, cvN = cvN, Nmin = Nmin)
+  
+  # ---- frailties (shape=rate => mean 1, var 1/a) ----
+  g1 <- stats::rgamma(M, shape = a1, rate = a1)  # fatal
+  g2 <- stats::rgamma(M, shape = a2, rate = a2)  # nonfatal
+  
+  # ---- subject indexing ----
+  n <- sum(Ni)
+  clu <- rep(seq_len(M), times = Ni)
+  trt <- Acl[clu]
+  g1s <- g1[clu]
+  g2s <- g2[clu]
+  id  <- unlist(lapply(Ni, seq_len), use.names = FALSE)
+  
+  # ---- copula uniforms ----
+  U <- gumbel_U2(n, eta = eta)
+  U1 <- U$U1
+  U2 <- U$U2
+  
+  # ---- Weibull PH inversion with frailty ----
+  r1 <- g1s * l1 * exp(th1 * trt)
+  r2 <- g2s * l2 * exp(th2 * trt)
+  T1 <- (-log(U1) / r1)^(1 / k1)  # fatal time, st=2
+  T2 <- (-log(U2) / r2)^(1 / k2)  # nonfatal time, st=1
+  
+  # ---- censoring: C*=Exp(xi), C=min(C*,tau), xi from P(C*<tau)=cens ----
+  xi <- if (cens == 0) 0 else -log(1 - cens) / tau
+  Cstar <- if (xi == 0) rep(Inf, n) else stats::rexp(n, rate = xi)
+  C <- pmin(Cstar, tau)
+  
+  # ---- observed event log (strict-compatible) ----
+  has_fatal <- (T1 < C)
+  has_nonft <- (T2 < pmin(T1, C))
+  
+  t_end  <- ifelse(has_fatal, T1, C)
+  st_end <- ifelse(has_fatal, 2L, 0L)
+  
+  nrow_out <- n + sum(has_nonft)
+  out_clu <- integer(nrow_out)
+  out_id  <- integer(nrow_out)
+  out_trt <- integer(nrow_out)
+  out_t   <- numeric(nrow_out)
+  out_st  <- integer(nrow_out)
+  
+  idx <- 0L
+  for (s in seq_len(n)) {
+    if (has_nonft[s]) {
+      idx <- idx + 1L
+      out_clu[idx] <- clu[s]
+      out_id[idx]  <- id[s]
+      out_trt[idx] <- trt[s]
+      out_t[idx]   <- T2[s]
+      out_st[idx]  <- 1L
+    }
+    idx <- idx + 1L
+    out_clu[idx] <- clu[s]
+    out_id[idx]  <- id[s]
+    out_trt[idx] <- trt[s]
+    out_t[idx]   <- t_end[s]
+    out_st[idx]  <- st_end[s]
+  }
+  
+  dat <- data.frame(clu = out_clu, id = out_id, trt = out_trt, t = out_t, st = out_st)
+  dat <- dat[order(dat$clu, dat$id, dat$t, dat$st), , drop = FALSE]
+  
+  attr(dat, "M")  <- M
+  attr(dat, "M1") <- M1
+  attr(dat, "Ni") <- Ni
+  dat
+}
+
+# ------------------------------------------------------------
+# Fit all requested methods once per dataset
+# Uses cw_* API (no log estimands)
+# ------------------------------------------------------------
+fit_all <- function(dat,
+                    alpha = 0.05,
+                    estm = c("WD","WR","WO","DOOR"),
+                    meth = c("wald_score","wald_proj","wald_jk","perm","score","jel"),
+                    B = 1000L,
+                    use_t = TRUE) {
+  
+  estm <- match.arg(estm, c("WD","WR","WO","DOOR"), several.ok = TRUE)
+  meth <- match.arg(meth, c("wald_score","wald_proj","wald_jk","perm","score","jel"), several.ok = TRUE)
+  
+  core    <- cw_core(dat, cluster="clu", subject="id", time="t", status="st", strict = TRUE)
+  core_tc <- cw_core_tc(dat, cluster="clu", subject="id", trt="trt", time="t", status="st", strict = TRUE)
+  
+  # cluster treatment vector A (length = #clusters)
+  A <- as.integer(tapply(dat$trt, dat$clu, function(z) unique(z)[1]))
+  
+  # one plug-in pi_tie for this dataset (common to all methods/estimands)
+  est0 <- cw_est(core, A)
+  pi_tie_hat <- est0$pi_tie
+  
+  out <- list()
+  
+  for (e in estm) {
+    
+    if ("wald_score" %in% meth) {
+      z <- cw_test("wald_score", core=core, A=A, estimand=e, alternative="two.sided", use_t=use_t)
+      out[[length(out)+1L]] <- data.frame(
+        meth="wald_score", estm=e,
+        est=z$estimate, se=z$se, var=if (is.finite(z$se)) z$se^2 else NA_real_,
+        stat=z$statistic, df=z$df, p=z$p_value,
+        rej=as.integer(is.finite(z$p_value) && z$p_value < alpha),
+        pi_tie = pi_tie_hat
+      )
+    }
+    
+    if ("wald_proj" %in% meth) {
+      z <- cw_test("wald_proj", core_tc=core_tc, estimand=e, alternative="two.sided", use_t=use_t)
+      out[[length(out)+1L]] <- data.frame(
+        meth="wald_proj", estm=e,
+        est=z$estimate, se=z$se, var=if (is.finite(z$se)) z$se^2 else NA_real_,
+        stat=z$statistic, df=z$df, p=z$p_value,
+        rej=as.integer(is.finite(z$p_value) && z$p_value < alpha),
+        pi_tie = pi_tie_hat
+      )
+    }
+    
+    if ("wald_jk" %in% meth) {
+      z <- cw_test("wald_jk", core=core, A=A, estimand=e, alternative="two.sided", use_t=use_t)
+      out[[length(out)+1L]] <- data.frame(
+        meth="wald_jk", estm=e,
+        est=z$estimate, se=z$se, var=if (is.finite(z$se)) z$se^2 else NA_real_,
+        stat=z$statistic, df=z$df, p=z$p_value,
+        rej=as.integer(is.finite(z$p_value) && z$p_value < alpha),
+        pi_tie = pi_tie_hat
+      )
+    }
+    
+    if ("perm" %in% meth) {
+      z <- cw_test("perm", core=core, A=A, estimand=e, alternative="two.sided", B=as.integer(B))
+      out[[length(out)+1L]] <- data.frame(
+        meth="perm", estm=e,
+        est=z$estimate, se=NA_real_, var=NA_real_,
+        stat=NA_real_, df=NA_real_, p=z$p_value,
+        rej=as.integer(is.finite(z$p_value) && z$p_value < alpha),
+        pi_tie = pi_tie_hat
+      )
+    }
+    
+    if ("jel" %in% meth) {
+      z <- cw_test("jel", core=core, A=A, estimand=e, null=NULL)
+      out[[length(out)+1L]] <- data.frame(
+        meth="jel", estm=e,
+        est=z$estimate, se=NA_real_, var=NA_real_,
+        stat=z$statistic, df=z$df, p=z$p_value,
+        rej=as.integer(is.finite(z$p_value) && z$p_value < alpha),
+        pi_tie = pi_tie_hat
+      )
+    }
+    
+    if ("score" %in% meth) {
+      z <- cw_test("score", core=core, A=A, estimand=e, alternative="two.sided", use_t=FALSE, B=0L)
+      out[[length(out)+1L]] <- data.frame(
+        meth="score", estm=e,
+        est=z$estimate, var=if (is.finite(z$se)) z$se^2 else NA_real_, se=z$se,
+        stat=z$statistic, df=z$df, p=z$p_value,
+        rej=as.integer(is.finite(z$p_value) && z$p_value < alpha),
+        pi_tie = pi_tie_hat
+      )
+    }
+  }
+
+
+  
+  
+  do.call(rbind, out)
+}
